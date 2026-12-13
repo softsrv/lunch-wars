@@ -4,14 +4,17 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // Claim 1.4: no pin in go.mod, Makefile, Dockerfile or compose.yaml floats.
-// The scan fails closed: it reads EVERY line of those four files as raw text,
-// never asking whether a line is a recipe, a rule or a YAML key, and refuses
-// any floating marker anywhere on it. The only lines skipped are full-line `#`
-// comments that do not continue a line ending in `\` (in go.mod, none: `#` is
-// not its comment). Prose files (README.md, CONTRIBUTING.md) are not read, so
+// The line scan fails closed: it reads EVERY line of those four files as raw
+// text and refuses any floating marker anywhere on it. The only lines skipped
+// are full-line `#` comments that do not continue a line ending in `\` (in
+// go.mod, none: `#` is not its comment). compose.yaml is also decoded with a
+// YAML parser, so which key is an image is decided by structure, never by
+// indentation. Prose files (README.md, CONTRIBUTING.md) are not read, so
 // they may name the forbidden forms.
 
 var (
@@ -22,10 +25,6 @@ var (
 	fltLatestRe    = regexp.MustCompile(`(?i)[@:]latest\b`)
 	// A module path with a version: `example.com/x/y@<version>`.
 	fltModVersionRe = regexp.MustCompile(`((?:[A-Za-z0-9._~-]+/)+[A-Za-z0-9._~-]+)@([^\s"';)&|]+)`)
-	fltImageWordRe  = regexp.MustCompile(`\bimage\b`)
-	fltImageKeyTail = regexp.MustCompile(`^["']?\s*:(.*)$`)
-	// An `image:` key at line start, bare or quoted (used by composeProblems).
-	fltComposeKeyRe = regexp.MustCompile(`^\s*(?:-\s+)?(?:image|"image"|'image')\s*:(.*)$`)
 	fltDockerFromRe = regexp.MustCompile(`(?i)\bfrom=([^\s,]+)`)
 	fltDigitsRe     = regexp.MustCompile(`^\d+$`)
 )
@@ -183,30 +182,25 @@ func fltDockerfileProblems(df string) []string {
 	return problems
 }
 
-// fltComposeProblems scans every compose.yaml line for the shared markers,
-// refuses flow-style mappings (`{` or `}`) as an unsupported form, and
-// requires every `image` word to be an `image:` key (bare or quoted) whose
-// value on the same line is a pinned reference. Anything else (an alias, a
-// block scalar, a complex key, `image` inside another word or value) fails.
+// fltComposeProblems scans every compose.yaml line for the shared markers
+// (`@latest` / `:latest` anywhere, comments aside), then decodes the file with
+// the shared YAML walker (composeImageKeys): every `image` key at any depth,
+// block or flow style, must be a scalar in any quoting style naming an exact
+// tag plus a sha256 digest. A non-scalar value, an alias, a merge key, an
+// invalid file or more than one document is a problem. A file with no YAML
+// document (comments only) names no image.
 func fltComposeProblems(compose string) []string {
-	var problems []string
-	for _, l := range fltScanLines(compose, true) {
-		line := strings.TrimSpace(l)
-		problems = append(problems, fltLineProblems(l)...)
-		if strings.ContainsAny(l, "{}") {
-			problems = append(problems, "flow-style mapping is not a supported form: "+line)
+	problems := fltAllLineProblems(compose, true)
+	_, keys, walkProblems := composeImageKeys(compose)
+	problems = append(problems, walkProblems...)
+	for _, k := range keys {
+		at := strings.Join(k.path, ".")
+		if k.value.Kind != yaml.ScalarNode {
+			problems = append(problems, at+": image is not a scalar")
 			continue
 		}
-		for _, loc := range fltImageWordRe.FindAllStringIndex(l, -1) {
-			m := fltImageKeyTail.FindStringSubmatch(l[loc[1]:])
-			if m == nil || (loc[0] > 0 && strings.ContainsAny(l[loc[0]-1:loc[0]], "-.")) {
-				problems = append(problems, "image is not a plain `image:` key: "+line)
-				continue
-			}
-			rest, _, _ := strings.Cut(m[1], " #")
-			if p := fltImageRefProblem(strings.TrimSpace(rest)); p != "" {
-				problems = append(problems, "image: "+p)
-			}
+		if p := fltImageRefProblem(k.value.Value); p != "" {
+			problems = append(problems, at+": "+p)
 		}
 	}
 	return problems
@@ -295,12 +289,23 @@ func TestFloatingPins_Cases(t *testing.T) {
 		{"compose list-item key latest", fltComposeProblems("  - image: postgres:latest\n"), true},
 		{"compose prose names latest", fltComposeProblems("# image: postgres:latest\n"), false},
 		{"compose flow-style sidecar latest", fltComposeProblems("services:\n  cache: {image: redis:latest}\n"), true},
-		{"compose flow-style pinned is still unsupported", fltComposeProblems("services:\n  cache: {image: \"postgres:16.16-alpine" + fltDigest + "\"}\n"), true},
-		{"compose flow-style services", fltComposeProblems("services: {}\n"), true},
+		{"compose flow-style sidecar unpinned, no latest", fltComposeProblems("services:\n  cache: {image: redis:7}\n"), true},
+		// The parser decides structure: a pinned flow-style image is a valid
+		// image key with an exact ref, so the floating check passes it.
+		{"compose flow-style pinned passes under the parser", fltComposeProblems("services:\n  cache: {image: \"postgres:16.16-alpine" + fltDigest + "\"}\n"), false},
+		// The parser decides structure: `services: {}` names no image, so the
+		// floating check has nothing that floats (composeProblems still fails it).
+		{"compose empty flow services names no image", fltComposeProblems("services: {}\n"), false},
 		{"compose flow sequence latest", fltComposeProblems("  cache:\n    command: [redis:latest]\n"), true},
 		{"compose image on next line", fltComposeProblems("    image:\n      redis:latest\n"), true},
+		{"compose image on next line unpinned, no latest", fltComposeProblems("    image:\n      redis:7.2\n"), true},
 		{"compose image block scalar", fltComposeProblems("    image: >-\n      redis\n"), true},
-		{"compose image alias", fltComposeProblems("    image: *img\n"), true},
+		{"compose image literal block unpinned", fltComposeProblems("    image: |-\n      postgres:16-alpine\n"), true},
+		{"compose image undefined alias", fltComposeProblems("    image: *img\n"), true},
+		{"compose image defined alias", fltComposeProblems("x: &img \"postgres:16.16-alpine" + fltDigest + "\"\ny:\n  image: *img\n"), true},
+		{"compose merge key", fltComposeProblems("x: &b\n  image: \"postgres:16.16-alpine" + fltDigest + "\"\ny:\n  <<: *b\n"), true},
+		{"compose image not a scalar", fltComposeProblems("    image: [redis]\n"), true},
+		{"compose deep image unpinned", fltComposeProblems("services:\n  a:\n    labels:\n      image: redis:7\n"), true},
 		{"compose complex image key", fltComposeProblems("    ? image\n    : redis\n"), true},
 		{"compose env latest", fltComposeProblems("    environment:\n      TAG: latest\n      REF: redis:latest\n"), true},
 	} {

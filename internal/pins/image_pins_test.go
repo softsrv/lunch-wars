@@ -1,12 +1,17 @@
 package pins
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 var (
@@ -82,64 +87,134 @@ func dockerfileProblems(dockerfile, gomod string) []string {
 	return problems
 }
 
-// composeProblems lists every way compose.yaml fails claim 1.6. It accepts
-// one strict shape and nothing else: `services:` at column 0, `test-pg:` (bare
-// or quoted) exactly one indent level under it, and `image:` exactly one
-// indent level under `test-pg:`, a direct property of the service. That must
-// be the only `image` token in the file (comments aside): an `image` at any
-// other place or depth (under labels, another service, a top-level key) fails.
-func composeProblems(compose string) []string {
+// composeImageKey is one mapping key `image` found anywhere in compose.yaml:
+// its key path from the document root (a sequence item is "[i]") and its value.
+type composeImageKey struct {
+	path  []string
+	value *yaml.Node
+}
+
+// composeImageKeys decodes compose.yaml with a YAML parser (never by reading
+// indentation or line shape) and walks the whole tree, block or flow style,
+// mappings and sequences, returning the document's root node (nil when the
+// file holds no document), every `image` key with its path and value, and the
+// problems that make the file unreadable for the pin checks: a decode error,
+// more than one document, or an alias or `<<` merge key anywhere (they could
+// supply an image the walk does not see as written, so they fail closed).
+func composeImageKeys(compose string) (*yaml.Node, []composeImageKey, []string) {
+	var docs []*yaml.Node
+	dec := yaml.NewDecoder(strings.NewReader(compose))
+	for {
+		var doc yaml.Node
+		err := dec.Decode(&doc)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, nil, []string{"compose.yaml is not valid YAML: " + err.Error()}
+		}
+		docs = append(docs, &doc)
+	}
+	if len(docs) > 1 {
+		return nil, nil, []string{"compose.yaml holds " + strconv.Itoa(len(docs)) + " YAML documents, want one"}
+	}
+	if len(docs) == 0 {
+		return nil, nil, nil
+	}
+	var keys []composeImageKey
 	var problems []string
-	var (
-		inServices               bool
-		servicesSeen             bool
-		levelIndent              = -1 // one indent level, from the first key under services:
-		inTestPG                 bool
-		directImage, otherImages int
-		image                    string
-	)
-	for _, raw := range strings.Split(compose, "\n") {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
+	walkComposeNode(docs[0], nil, &keys, &problems)
+	var root *yaml.Node
+	if len(docs[0].Content) == 1 {
+		root = docs[0].Content[0]
+	}
+	return root, keys, problems
+}
+
+func walkComposeNode(n *yaml.Node, path []string, keys *[]composeImageKey, problems *[]string) {
+	at := func() string {
+		if len(path) == 0 {
+			return "the root"
 		}
-		indent := len(raw) - len(strings.TrimLeft(raw, " "))
-		if indent == 0 {
-			inServices = trimmed == "services:"
-			servicesSeen = servicesSeen || inServices
-			inTestPG = false
-		} else if inServices {
-			if levelIndent == -1 {
-				levelIndent = indent
+		return strings.Join(path, ".")
+	}
+	child := func(seg string) []string {
+		return append(append([]string(nil), path...), seg)
+	}
+	switch n.Kind {
+	case yaml.DocumentNode:
+		for _, c := range n.Content {
+			walkComposeNode(c, path, keys, problems)
+		}
+	case yaml.AliasNode:
+		*problems = append(*problems, "alias at "+at()+" is not supported (fail closed)")
+	case yaml.SequenceNode:
+		for i, c := range n.Content {
+			walkComposeNode(c, child("["+strconv.Itoa(i)+"]"), keys, problems)
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			k, v := n.Content[i], n.Content[i+1]
+			if k.Kind != yaml.ScalarNode {
+				*problems = append(*problems, "non-scalar mapping key at "+at()+" is not supported (fail closed)")
+				walkComposeNode(k, path, keys, problems)
+				walkComposeNode(v, path, keys, problems)
+				continue
 			}
-			if indent == levelIndent {
-				key := strings.Trim(strings.TrimSuffix(trimmed, ":"), `"'`)
-				inTestPG = strings.HasSuffix(trimmed, ":") && key == "test-pg"
+			if k.Tag == "!!merge" || k.Value == "<<" {
+				*problems = append(*problems, "`<<` merge key at "+at()+" is not supported (fail closed)")
+				continue
 			}
+			p := child(k.Value)
+			if k.Value == "image" {
+				*keys = append(*keys, composeImageKey{path: p, value: v})
+			}
+			walkComposeNode(v, p, keys, problems)
 		}
-		if !fltImageWordRe.MatchString(raw) {
+	}
+}
+
+// composeMapValue returns the value of key in mapping m (nil when m is not a
+// mapping or has no such key).
+func composeMapValue(m *yaml.Node, key string) *yaml.Node {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Kind == yaml.ScalarNode && m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+// composeProblems lists every way compose.yaml fails claim 1.6: the decoded
+// document must have a `services` mapping holding a `test-pg` service whose
+// direct `image` (services.test-pg.image) exists exactly once and is a scalar,
+// in any quoting style, naming postgres:16.<n>-alpine@sha256:<digest>. Any
+// other `image` key, at any depth and in any style, is a problem.
+func composeProblems(compose string) []string {
+	root, keys, problems := composeImageKeys(compose)
+	services := composeMapValue(root, "services")
+	if services == nil || services.Kind != yaml.MappingNode {
+		problems = append(problems, "compose.yaml has no `services` mapping")
+	} else if pg := composeMapValue(services, "test-pg"); pg == nil || pg.Kind != yaml.MappingNode {
+		problems = append(problems, "services has no `test-pg` service mapping")
+	}
+	direct := 0
+	var image *yaml.Node
+	for _, k := range keys {
+		if slices.Equal(k.path, []string{"services", "test-pg", "image"}) {
+			direct++
+			image = k.value
 			continue
 		}
-		m := fltComposeKeyRe.FindStringSubmatch(raw)
-		if m != nil && inServices && inTestPG && indent == 2*levelIndent && strings.Count(raw, "image") == 1 {
-			directImage++
-			rest, _, _ := strings.Cut(m[1], " #")
-			image = strings.Trim(strings.TrimSpace(rest), `"'`)
-			continue
-		}
-		otherImages++
+		problems = append(problems, "an image is named outside services.test-pg.image: "+strings.Join(k.path, "."))
 	}
-	if !servicesSeen {
-		problems = append(problems, "compose.yaml has no `services:` at column 0")
-	}
-	if directImage != 1 {
-		problems = append(problems, "test-pg must have exactly one direct `image:` (found "+strconv.Itoa(directImage)+")")
-	}
-	if otherImages != 0 {
-		problems = append(problems, "an image is named outside services.test-pg.image ("+strconv.Itoa(otherImages)+" line(s))")
-	}
-	if directImage == 1 && !composePGRe.MatchString(image) {
-		problems = append(problems, "image is not postgres:16.x-alpine@sha256:<digest>: "+image)
+	if direct != 1 {
+		problems = append(problems, "test-pg must have exactly one direct `image` (found "+strconv.Itoa(direct)+")")
+	} else if image.Kind != yaml.ScalarNode || !composePGRe.MatchString(image.Value) {
+		problems = append(problems, "image is not postgres:16.x-alpine@sha256:<digest>: "+image.Value)
 	}
 	return problems
 }
@@ -219,7 +294,8 @@ func TestComposeProblems_Cases(t *testing.T) {
 		{"latest", "services:\n  test-pg:\n    image: postgres:latest\n", "image is not"},
 		{"no digest", strings.Replace(good, "@sha256:"+digest, "", 1), "image is not"},
 		{"other major", strings.Replace(good, "16.11", "17.2", 1), "image is not"},
-		{"no image", "services:\n  test-pg:\n", "exactly one direct"},
+		{"no image", "services:\n  test-pg:\n    ports: []\n", "exactly one direct"},
+		{"test-pg with a null body", "services:\n  test-pg:\n", "no `test-pg` service mapping"},
 		{"wrong service", strings.Replace(good, "test-pg", "db", 1), "exactly one direct"},
 		{"renamed service, test-pg only in a comment", "# test-pg: migrated to db\nservices:\n  # test-pg:\n  db:\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
 		{"test-pg exists but another service owns the image", "services:\n  test-pg:\n    ports:\n      - \"55432:5432\"\n  db:\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
@@ -229,13 +305,35 @@ func TestComposeProblems_Cases(t *testing.T) {
 		{"pinned value only under test-pg.labels", "services:\n  test-pg:\n    labels:\n      image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
 		{"labels image beside the direct image", good + "    labels:\n      image: postgres:16.11-alpine@sha256:" + digest + "\n", "outside services.test-pg.image"},
 		{"image nested deeper under test-pg", "services:\n  test-pg:\n    deploy:\n      x:\n        image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
-		{"image as a label value", good + "    labels:\n      - \"image=postgres\"\n", "outside services.test-pg.image"},
+		// The parser decides structure: `image=postgres` in a label list is a
+		// string value, not an image key, so it names no image and passes.
+		{"image=postgres as a label value is not an image key", good + "    labels:\n      - \"image=postgres\"\n", ""},
 		{"two direct images", good + "    image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
-		{"services not at column 0", "  services:\n    test-pg:\n      image: postgres:16.11-alpine@sha256:" + digest + "\n", "no `services:` at column 0"},
+		// The parser decides structure: a uniformly indented document whose
+		// root key is `services` is the same mapping as one at column 0.
+		{"services indented uniformly still parses as the root services", "  services:\n    test-pg:\n      image: postgres:16.11-alpine@sha256:" + digest + "\n", ""},
 		{"test-pg two levels under services", "services:\n  group:\n    test-pg:\n      image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
 		{"wider indent, still one level each", "services:\n    test-pg:\n        image: postgres:16.11-alpine@sha256:" + digest + "\n", ""},
 		{"image in another top-level section", good + "volumes:\n  image: {}\n", "outside services.test-pg.image"},
 		{"quoted service and key", "services:\n  \"test-pg\":\n    'image': \"postgres:16.11-alpine@sha256:" + digest + "\"\n", ""},
+		// The review's case: unequal indentation steps put a pinned image under
+		// labels, with no direct image on the service.
+		{"unequal indents: label image at 4, labels at 3, test-pg at 2", "services:\n  test-pg:\n   labels:\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
+		{"unequal indents: label image also outside", "services:\n  test-pg:\n   labels:\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", "outside services.test-pg.image"},
+		{"flow-style sidecar latest beside a good test-pg", good + "  cache: {image: redis:latest}\n", "outside services.test-pg.image"},
+		{"quoted image key with a pinned value under another service", good + "  db:\n    \"image\": postgres:16.11-alpine@sha256:" + digest + "\n", "outside services.test-pg.image"},
+		{"services is an empty flow mapping", "services: {}\n", "no `test-pg` service mapping"},
+		{"no services at all", "volumes:\n  data: {}\n", "no `services` mapping"},
+		{"image in a top-level x- section", good + "x-base:\n  image: postgres:16.11-alpine@sha256:" + digest + "\n", "outside services.test-pg.image"},
+		{"alias for the image", "x-img: &img postgres:16.11-alpine@sha256:" + digest + "\nservices:\n  test-pg:\n    image: *img\n", "alias"},
+		{"merge key supplies the image", "x-base: &base\n  image: postgres:16.11-alpine@sha256:" + digest + "\nservices:\n  test-pg:\n    <<: *base\n", "merge key"},
+		{"two documents", good + "---\n" + good, "YAML documents"},
+		{"invalid YAML", "services:\n  test-pg:\n    image: [unclosed\n", "not valid YAML"},
+		{"empty file", "", "no `services` mapping"},
+		{"extra keys around image", "services:\n  test-pg:\n    environment:\n      A: b\n    image: postgres:16.11-alpine@sha256:" + digest + "\n    ports:\n      - \"55432:5432\"\n", ""},
+		{"pinned flow-style test-pg", "services:\n  test-pg: {image: \"postgres:16.11-alpine@sha256:" + digest + "\"}\n", ""},
+		{"image value is a mapping", "services:\n  test-pg:\n    image: {name: postgres}\n", "image is not"},
+		{"block scalar image floating", "services:\n  test-pg:\n    image: >-\n      postgres:16-alpine\n", "image is not"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
