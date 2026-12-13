@@ -194,16 +194,9 @@ func TestAirIsLockedTool(t *testing.T) {
 	}
 
 	sum := readRepoFile(t, "go.sum")
-	for _, suffix := range []string{" h1:", "/go.mod h1:"} {
-		want := airModule + " v1.67.5"
-		found := false
-		for _, l := range lines(sum) {
-			if strings.HasPrefix(l, want) && strings.Contains(l, suffix) {
-				found = true
-			}
-		}
-		if !found {
-			t.Errorf("go.sum lacks the %q hash of %s v1.67.5", strings.TrimSpace(suffix), airModule)
+	for _, version := range []string{"v1.67.5", "v1.67.5/go.mod"} {
+		if !hasSumEntry(sum, airModule, version) {
+			t.Errorf("go.sum lacks the h1 hash of %s %s", airModule, version)
 		}
 	}
 
@@ -215,6 +208,43 @@ func TestAirIsLockedTool(t *testing.T) {
 	for i, l := range lines(mk) {
 		if strings.Contains(l, "air-install") {
 			t.Errorf("Makefile:%d still mentions air-install", i+1)
+		}
+	}
+}
+
+// hasSumEntry reports whether go.sum holds an h1 hash for exactly module at
+// version, where version is either a bare version (the module archive) or
+// "<version>/go.mod" (the go.mod file alone). Fields are compared whole so a
+// /go.mod entry never stands in for the archive entry.
+func hasSumEntry(sum, module, version string) bool {
+	for _, l := range lines(sum) {
+		f := strings.Fields(l)
+		if len(f) == 3 && f[0] == module && f[1] == version && strings.HasPrefix(f[2], "h1:") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestHasSumEntry(t *testing.T) {
+	const archive = airModule + " v1.67.5 h1:abc=\n"
+	const gomodOnly = airModule + " v1.67.5/go.mod h1:def=\n"
+	cases := []struct {
+		name, sum, version string
+		want               bool
+	}{
+		{"archive present", archive + gomodOnly, "v1.67.5", true},
+		{"go.mod present", archive + gomodOnly, "v1.67.5/go.mod", true},
+		{"only go.mod hash does not count as archive", gomodOnly, "v1.67.5", false},
+		{"only archive hash does not count as go.mod", archive, "v1.67.5/go.mod", false},
+		{"other version", airModule + " v1.67.4 h1:abc=\n", "v1.67.5", false},
+		{"prefix module", airModule + "x v1.67.5 h1:abc=\n", "v1.67.5", false},
+		{"non-h1 hash", airModule + " v1.67.5 h2:abc=\n", "v1.67.5", false},
+		{"empty", "", "v1.67.5", false},
+	}
+	for _, c := range cases {
+		if got := hasSumEntry(c.sum, airModule, c.version); got != c.want {
+			t.Errorf("%s: hasSumEntry(%q) = %v, want %v", c.name, c.version, got, c.want)
 		}
 	}
 }

@@ -14,7 +14,8 @@ var (
 	fltImageTagRe   = regexp.MustCompile(`^\d+(\.\d+)+(-[A-Za-z0-9.]+)?$`)
 	fltDigestRe     = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	fltGoInstallRe  = regexp.MustCompile(`\bgo\s+(install|get)\b`)
-	fltInstallRefRe = regexp.MustCompile(`\S+@(\S+)`)
+	fltShellSepRe   = regexp.MustCompile(`&&|\|\||[;|]`)
+	fltComposeKeyRe = regexp.MustCompile(`^\s*(?:-\s+)?(?:image|"image"|'image')\s*:(.*)$`)
 )
 
 // fltImageRefProblem returns why an image reference floats ("" when it is an
@@ -57,31 +58,51 @@ func fltGoModProblems(gomod string) []string {
 	return problems
 }
 
-// fltMakefileProblems checks every `go install` / `go get` line for an exact @vX.Y.Z.
+// fltMakefileProblems checks every package of every `go install` / `go get`
+// command on a recipe line (each command of a `&&`, `||`, `;` or `|` chain)
+// for an exact @vX.Y.Z.
 func fltMakefileProblems(mk string) []string {
 	var problems []string
 	for _, l := range lines(mk) {
-		if !strings.HasPrefix(l, "\t") || !fltGoInstallRe.MatchString(l) {
+		if !strings.HasPrefix(l, "\t") {
 			continue
 		}
-		m := fltInstallRefRe.FindStringSubmatch(l)
-		if m == nil || !semverRe.MatchString(m[1]) {
-			problems = append(problems, "go install without an exact @vX.Y.Z: "+strings.TrimSpace(l))
+		for _, cmd := range fltShellSepRe.Split(l, -1) {
+			loc := fltGoInstallRe.FindStringIndex(cmd)
+			if loc == nil {
+				continue
+			}
+			pkgs := 0
+			for _, arg := range strings.Fields(cmd[loc[1]:]) {
+				arg = strings.Trim(arg, `"'`)
+				if strings.HasPrefix(arg, "-") {
+					continue
+				}
+				pkgs++
+				_, v, ok := strings.Cut(arg, "@")
+				if !ok || !semverRe.MatchString(v) {
+					problems = append(problems, "go install without an exact @vX.Y.Z: "+strings.TrimSpace(cmd))
+				}
+			}
+			if pkgs == 0 {
+				problems = append(problems, "go install names no package: "+strings.TrimSpace(cmd))
+			}
 		}
 	}
 	return problems
 }
 
-// fltDockerfileProblems checks every line-start FROM.
+// fltDockerfileProblems checks every FROM instruction, in any case and with
+// any whitespace around it.
 func fltDockerfileProblems(df string) []string {
 	var problems []string
 	for _, l := range lines(df) {
-		rest, ok := strings.CutPrefix(l, "FROM ")
-		if !ok {
+		fields := strings.Fields(l)
+		if len(fields) == 0 || !strings.EqualFold(fields[0], "FROM") {
 			continue
 		}
 		var ref string
-		for _, f := range strings.Fields(rest) {
+		for _, f := range fields[1:] {
 			if !strings.HasPrefix(f, "--") {
 				ref = f
 				break
@@ -94,14 +115,15 @@ func fltDockerfileProblems(df string) []string {
 	return problems
 }
 
-// fltComposeProblems checks every `image:` key.
+// fltComposeProblems checks every `image:` key, bare or quoted.
 func fltComposeProblems(compose string) []string {
 	var problems []string
 	for _, l := range lines(compose) {
-		rest, ok := strings.CutPrefix(strings.TrimSpace(l), "image:")
-		if !ok {
+		m := fltComposeKeyRe.FindStringSubmatch(l)
+		if m == nil {
 			continue
 		}
+		rest, _, _ := strings.Cut(m[1], " #")
 		if p := fltImageRefProblem(strings.TrimSpace(rest)); p != "" {
 			problems = append(problems, "image: "+p)
 		}
@@ -141,6 +163,11 @@ func TestFloatingPins_Cases(t *testing.T) {
 		{"make install latest", fltMakefileProblems("x:\n\tgo install example.com/t@latest\n"), true},
 		{"make install unversioned", fltMakefileProblems("x:\n\t@go install example.com/t\n"), true},
 		{"make get branch", fltMakefileProblems("x:\n\tgo get -tool example.com/t@master\n"), true},
+		{"make chained second latest", fltMakefileProblems("x:\n\tgo install example.com/one@v1.2.3 && go install example.com/two@latest\n"), true},
+		{"make semicolon second unversioned", fltMakefileProblems("x:\n\tgo install example.com/one@v1.2.3; go install example.com/two\n"), true},
+		{"make chained both exact", fltMakefileProblems("x:\n\tgo install example.com/one@v1.2.3 && go install example.com/two@v0.4.0\n"), false},
+		{"make two packages second latest", fltMakefileProblems("x:\n\tgo install example.com/one@v1.2.3 example.com/two@latest\n"), true},
+		{"make install no package", fltMakefileProblems("x:\n\tgo install\n"), true},
 		{"make comment names latest", fltMakefileProblems("# go install x@latest\nx:\n\tgo build ./...\n"), false},
 
 		{"FROM exact", fltDockerfileProblems("FROM golang:1.27.5-bookworm" + fltDigest + "\n"), false},
@@ -151,6 +178,10 @@ func TestFloatingPins_Cases(t *testing.T) {
 		{"FROM major-only tag", fltDockerfileProblems("FROM golang:1" + fltDigest + "\n"), true},
 		{"FROM short digest", fltDockerfileProblems("FROM golang:1.27.5@sha256:abc\n"), true},
 		{"FROM registry port, no tag", fltDockerfileProblems("FROM localhost:5000/golang" + fltDigest + "\n"), true},
+		{"FROM tab latest", fltDockerfileProblems("FROM\tgolang:latest\n"), true},
+		{"from lowercase latest", fltDockerfileProblems("from golang:latest\n"), true},
+		{"FROM indented no digest", fltDockerfileProblems("  FROM golang:1.27.5-bookworm\n"), true},
+		{"FROM tab exact", fltDockerfileProblems("FROM\tgolang:1.27.5-bookworm" + fltDigest + "\n"), false},
 		{"FROM in comment", fltDockerfileProblems("# FROM golang:latest\n"), false},
 
 		{"compose exact", fltComposeProblems("    image: postgres:16.16-alpine" + fltDigest + "\n"), false},
@@ -158,6 +189,11 @@ func TestFloatingPins_Cases(t *testing.T) {
 		{"compose no digest", fltComposeProblems("    image: postgres:16.16-alpine\n"), true},
 		{"compose floating minor", fltComposeProblems("    image: postgres:16-alpine" + fltDigest + "\n"), true},
 		{"compose quoted floating", fltComposeProblems("    image: \"postgres:latest\"\n"), true},
+		{"compose quoted key latest", fltComposeProblems("    \"image\": \"postgres:latest\"\n"), true},
+		{"compose single-quoted key latest", fltComposeProblems("    'image': postgres:latest\n"), true},
+		{"compose quoted key exact", fltComposeProblems("    \"image\": \"postgres:16.16-alpine" + fltDigest + "\"\n"), false},
+		{"compose exact with comment", fltComposeProblems("    image: postgres:16.16-alpine" + fltDigest + " # pinned\n"), false},
+		{"compose list-item key latest", fltComposeProblems("  - image: postgres:latest\n"), true},
 		{"compose prose names latest", fltComposeProblems("# image: postgres:latest\n"), false},
 	} {
 		fltExpect(t, c.name, c.got, c.bad)

@@ -2,7 +2,9 @@ BINARY := munchbot
 CMD    := ./cmd/munchbot
 
 # go.mod's toolchain line is the one owner of the Go release; every recipe runs under it.
-export GOTOOLCHAIN := $(shell awk '/^toolchain /{print $$2}' go.mod)
+# `override` keeps a command-line (make GOTOOLCHAIN=local) or `make -e` environment
+# value from replacing it or slipping past the guard below.
+override export GOTOOLCHAIN := $(shell awk '/^toolchain /{print $$2}' go.mod)
 ifeq ($(strip $(GOTOOLCHAIN)),)
 $(error go.mod has no toolchain line; add "toolchain goX.Y.Z")
 endif

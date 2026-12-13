@@ -18,6 +18,12 @@ var (
 	pgImageKeyRe       = regexp.MustCompile(`image:\s*\S*postgres`)
 )
 
+// versionCheckRun is the one RUN step that enforces claim 1.5: `test` exits
+// non-zero, failing the image build, when the image's Go differs from go.mod's
+// toolchain release. Only this exact line counts; a RUN that merely mentions
+// the same words (an echo, a `|| true`) enforces nothing.
+const versionCheckRun = `RUN test "$(go env GOVERSION)" = "$(awk '/^toolchain /{print $2}' go.mod)"`
+
 // imgToolchainRelease returns go.mod's exact toolchain release ("go1.27.5").
 func imgToolchainRelease(gomod string) (string, bool) {
 	m := imgToolchainLineRe.FindStringSubmatch(gomod)
@@ -54,8 +60,7 @@ func dockerfileProblems(dockerfile, gomod string) []string {
 			if copyMod == -1 {
 				copyMod = i
 			}
-		case strings.HasPrefix(line, "RUN ") && strings.Contains(line, "go env GOVERSION") &&
-			strings.Contains(line, "go.mod") && strings.Contains(line, "toolchain"):
+		case line == versionCheckRun:
 			check = i
 		}
 	}
@@ -79,21 +84,44 @@ func dockerfileProblems(dockerfile, gomod string) []string {
 // composeProblems lists every way compose.yaml fails claim 1.6.
 func composeProblems(compose string) []string {
 	var problems []string
-	var images []string
-	for _, line := range strings.Split(compose, "\n") {
-		line = strings.TrimSpace(line)
-		if rest, ok := strings.CutPrefix(line, "image:"); ok {
-			images = append(images, strings.TrimSpace(rest))
+	type owned struct{ service, image string }
+	var images []owned
+	inServices := false
+	service, serviceIndent := "", -1
+	for _, raw := range strings.Split(compose, "\n") {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(raw) - len(strings.TrimLeft(raw, " "))
+		switch {
+		case indent == 0:
+			inServices = trimmed == "services:"
+			service, serviceIndent = "", -1
+		case inServices && (serviceIndent == -1 || indent <= serviceIndent):
+			// A key directly under services: names a service.
+			serviceIndent = indent
+			service = strings.TrimSuffix(trimmed, ":")
+			continue
+		}
+		// Every image: line counts toward "exactly one"; only one nested
+		// under a service has an owner.
+		if rest, ok := strings.CutPrefix(trimmed, "image:"); ok {
+			owner := ""
+			if inServices && indent > serviceIndent {
+				owner = service
+			}
+			images = append(images, owned{owner, strings.TrimSpace(rest)})
 		}
 	}
 	if len(images) != 1 {
 		return []string{"compose.yaml must name exactly one image"}
 	}
-	if !composePGRe.MatchString(images[0]) {
-		problems = append(problems, "image is not postgres:16.x-alpine@sha256:<digest>: "+images[0])
+	if !composePGRe.MatchString(images[0].image) {
+		problems = append(problems, "image is not postgres:16.x-alpine@sha256:<digest>: "+images[0].image)
 	}
-	if !strings.Contains(compose, "test-pg:") {
-		problems = append(problems, "no test-pg service")
+	if images[0].service != "test-pg" {
+		problems = append(problems, "no test-pg service owns the image (owner: "+images[0].service+")")
 	}
 	return problems
 }
@@ -145,6 +173,9 @@ func TestDockerfileProblems_Cases(t *testing.T) {
 		{"no GOTOOLCHAIN=local", strings.Replace(imgGoodDockerfile, "ENV GOTOOLCHAIN=local\n", "", 1), imgGoodGoMod, "GOTOOLCHAIN=local missing"},
 		{"no version check", strings.Replace(imgGoodDockerfile, "RUN test \"$(go env GOVERSION)\" = \"$(awk '/^toolchain /{print $2}' go.mod)\"\n", "", 1), imgGoodGoMod, "no RUN step"},
 		{"check before go.mod copy", "FROM golang:1.27.5-bookworm@sha256:" + digest + "\nENV GOTOOLCHAIN=local\nRUN test \"$(go env GOVERSION)\" = \"$(awk '/^toolchain /{print $2}' go.mod)\"\nCOPY go.mod go.sum ./\n", imgGoodGoMod, "before go.mod is copied"},
+		{"check only echoes", strings.Replace(imgGoodDockerfile, "RUN test ", "RUN echo ", 1), imgGoodGoMod, "no RUN step"},
+		{"check swallowed by || true", strings.Replace(imgGoodDockerfile, "go.mod)\"\n", "go.mod)\" || true\n", 1), imgGoodGoMod, "no RUN step"},
+		{"check in a comment", strings.Replace(imgGoodDockerfile, "RUN test ", "# RUN test ", 1), imgGoodGoMod, "no RUN step"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -172,6 +203,10 @@ func TestComposeProblems_Cases(t *testing.T) {
 		{"other major", strings.Replace(good, "16.11", "17.2", 1), "image is not"},
 		{"no image", "services:\n  test-pg:\n", "exactly one image"},
 		{"wrong service", strings.Replace(good, "test-pg", "db", 1), "no test-pg service"},
+		{"renamed service, test-pg only in a comment", "# test-pg: migrated to db\nservices:\n  # test-pg:\n  db:\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", "no test-pg service"},
+		{"test-pg exists but another service owns the image", "services:\n  test-pg:\n    ports:\n      - \"55432:5432\"\n  db:\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", "no test-pg service"},
+		{"image outside services", "x-test-pg:\n  image: postgres:16.11-alpine@sha256:" + digest + "\nservices:\n  test-pg:\n    ports: []\n", "no test-pg service"},
+		{"test-pg with more keys before image", "services:\n  test-pg:\n    environment:\n      POSTGRES_DB: munchbot\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
