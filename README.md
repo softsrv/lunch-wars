@@ -90,12 +90,10 @@ The Postgres-backed tests in `internal/store` are skipped unless
 database:
 
 ```sh
-docker run -d --rm --name munchbot-test-pg \
-  -e POSTGRES_PASSWORD=munchbot -e POSTGRES_DB=munchbot \
-  -p 55432:5432 postgres:16-alpine
+docker compose up -d test-pg
 
 MUNCHBOT_TEST_DATABASE_URL="postgres://postgres:munchbot@localhost:55432/munchbot?sslmode=disable" \
   go test ./... -v
 
-docker stop munchbot-test-pg
+docker compose down
 ```

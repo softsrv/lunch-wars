@@ -1,0 +1,8 @@
+# Mirrors .gitignore, so `COPY . .` never copies a local .env (bot token)
+# or build output into the image.
+.git
+/munchbot
+/bin/
+/tmp/
+.env
+*.log
