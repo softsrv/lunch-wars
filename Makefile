@@ -1,15 +1,17 @@
 BINARY := munchbot
 CMD    := ./cmd/munchbot
 
-.PHONY: dev build run test fmt vet tidy clean air-install
+# go.mod's toolchain line is the one owner of the Go release; every recipe runs under it.
+export GOTOOLCHAIN := $(shell awk '/^toolchain /{print $$2}' go.mod)
+ifeq ($(strip $(GOTOOLCHAIN)),)
+$(error go.mod has no toolchain line; add "toolchain goX.Y.Z")
+endif
 
-## dev: run the app with hot reloading via air (the app loads .env itself)
-dev: air-install
-	air -c .air.toml
+.PHONY: dev build run test fmt vet tidy clean
 
-## air-install: install air if it isn't already on PATH
-air-install:
-	@command -v air >/dev/null 2>&1 || go install github.com/air-verse/air@latest
+## dev: run the app with hot reloading via air, locked in go.mod (the app loads .env itself)
+dev:
+	go tool air -c .air.toml
 
 ## build: compile the binary to bin/munchbot
 build:
@@ -25,7 +27,7 @@ test:
 
 ## fmt: format all Go source files
 fmt:
-	gofmt -l -w .
+	go fmt ./...
 
 ## vet: run go vet
 vet:
