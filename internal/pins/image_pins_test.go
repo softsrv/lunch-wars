@@ -101,17 +101,19 @@ func composeProblems(compose string) []string {
 		case inServices && (serviceIndent == -1 || indent <= serviceIndent):
 			// A key directly under services: names a service.
 			serviceIndent = indent
-			service = strings.TrimSuffix(trimmed, ":")
+			service = strings.Trim(strings.TrimSuffix(trimmed, ":"), `"'`)
 			continue
 		}
-		// Every image: line counts toward "exactly one"; only one nested
-		// under a service has an owner.
-		if rest, ok := strings.CutPrefix(trimmed, "image:"); ok {
+		// Every image key (bare or quoted, the same keys the floating scan
+		// reads) counts toward "exactly one"; only one nested under a service
+		// has an owner.
+		if m := fltComposeKeyRe.FindStringSubmatch(raw); m != nil {
 			owner := ""
 			if inServices && indent > serviceIndent {
 				owner = service
 			}
-			images = append(images, owned{owner, strings.TrimSpace(rest)})
+			rest, _, _ := strings.Cut(m[1], " #")
+			images = append(images, owned{owner, strings.Trim(strings.TrimSpace(rest), `"'`)})
 		}
 	}
 	if len(images) != 1 {
@@ -207,6 +209,8 @@ func TestComposeProblems_Cases(t *testing.T) {
 		{"test-pg exists but another service owns the image", "services:\n  test-pg:\n    ports:\n      - \"55432:5432\"\n  db:\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", "no test-pg service"},
 		{"image outside services", "x-test-pg:\n  image: postgres:16.11-alpine@sha256:" + digest + "\nservices:\n  test-pg:\n    ports: []\n", "no test-pg service"},
 		{"test-pg with more keys before image", "services:\n  test-pg:\n    environment:\n      POSTGRES_DB: munchbot\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", ""},
+		{"quoted image key under another service", good + "  db:\n    \"image\": postgres:latest\n", "exactly one image"},
+		{"quoted service and key", "services:\n  \"test-pg\":\n    'image': \"postgres:16.11-alpine@sha256:" + digest + "\"\n", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

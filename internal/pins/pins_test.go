@@ -3,7 +3,10 @@
 package pins
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -116,8 +119,7 @@ func TestMakefileRunsGoUnderGoModToolchain(t *testing.T) {
 
 	exportIdx, guardIdx := -1, -1
 	for i, l := range ls {
-		if exportIdx < 0 && strings.HasPrefix(l, "export GOTOOLCHAIN") &&
-			strings.Contains(l, "go.mod") && strings.Contains(l, "toolchain") {
+		if exportIdx < 0 && isOverridePin(l) {
 			exportIdx = i
 		}
 		if guardIdx < 0 && strings.HasPrefix(l, "$(error") && strings.Contains(l, "toolchain") {
@@ -125,7 +127,10 @@ func TestMakefileRunsGoUnderGoModToolchain(t *testing.T) {
 		}
 	}
 	if exportIdx < 0 {
-		t.Fatal("Makefile must `export GOTOOLCHAIN` derived from go.mod's toolchain line")
+		t.Fatal("Makefile must `override export GOTOOLCHAIN :=` derived from go.mod's toolchain line")
+	}
+	for _, p := range gotoolchainAssignProblems(mk) {
+		t.Error(p)
 	}
 	if guardIdx < 0 {
 		t.Fatal("Makefile must $(error ...) when go.mod has no toolchain line")
@@ -153,6 +158,124 @@ func TestMakefileRunsGoUnderGoModToolchain(t *testing.T) {
 				strings.HasPrefix(cmd, "air ") {
 				t.Errorf("Makefile:%d runs a toolchain binary directly: %q", i+1, l)
 			}
+		}
+	}
+}
+
+// isOverridePin reports whether a Makefile line is the one form of the pin that
+// a caller cannot replace: `override export GOTOOLCHAIN :=` read from go.mod's
+// toolchain line. A plain `export GOTOOLCHAIN :=` loses to `make GOTOOLCHAIN=x`.
+func isOverridePin(l string) bool {
+	f := strings.Fields(l)
+	return len(f) >= 4 && f[0] == "override" && f[1] == "export" &&
+		f[2] == "GOTOOLCHAIN" && f[3] == ":=" &&
+		strings.Contains(l, "go.mod") && strings.Contains(l, "toolchain")
+}
+
+var gotoolchainAssignRe = regexp.MustCompile(`^\s*(?:(?:override|export)\s+)*GOTOOLCHAIN\s*(?:=|:=|::=|\?=|\+=|!=)`)
+
+// gotoolchainAssignProblems lists every Makefile (non-recipe) assignment of
+// GOTOOLCHAIN that is not the single override pin, and a second pin.
+func gotoolchainAssignProblems(mk string) []string {
+	var out []string
+	pins := 0
+	for i, l := range lines(mk) {
+		if strings.HasPrefix(l, "\t") || !gotoolchainAssignRe.MatchString(l) {
+			continue
+		}
+		if isOverridePin(l) {
+			if pins++; pins == 1 {
+				continue
+			}
+		}
+		out = append(out, fmt.Sprintf("Makefile:%d assigns GOTOOLCHAIN other than the one `override export GOTOOLCHAIN :=` from go.mod: %q", i+1, l))
+	}
+	if pins == 0 {
+		out = append(out, "Makefile has no `override export GOTOOLCHAIN :=` from go.mod's toolchain line")
+	}
+	return out
+}
+
+func TestGotoolchainAssignProblems(t *testing.T) {
+	const pin = "override export GOTOOLCHAIN := $(shell awk '/^toolchain /{print $$2}' go.mod)\n"
+	cases := []struct {
+		name, mk string
+		ok       bool
+	}{
+		{"override pin", pin, true},
+		{"plain export loses to callers", "export GOTOOLCHAIN := $(shell awk '/^toolchain /{print $$2}' go.mod)\n", false},
+		{"override without export", "override GOTOOLCHAIN := $(shell awk '/^toolchain /{print $$2}' go.mod)\n", false},
+		{"pin then conditional reassign", pin + "GOTOOLCHAIN ?= local\n", false},
+		{"pin then export reassign", pin + "export GOTOOLCHAIN=local\n", false},
+		{"two pins", pin + pin, false},
+		{"no pin", "BINARY := x\n", false},
+		{"recipe use is not an assignment", pin + "test:\n\tGOTOOLCHAIN=$(GOTOOLCHAIN) go test ./...\n", true},
+	}
+	for _, c := range cases {
+		if got := gotoolchainAssignProblems(c.mk); (len(got) == 0) != c.ok {
+			t.Errorf("%s: problems %q, want ok=%v", c.name, got, c.ok)
+		}
+	}
+}
+
+// runRepoMakefile copies the real Makefile beside the given go.mod in a temp dir
+// and asks make for the GOTOOLCHAIN a recipe would see.
+func runRepoMakefile(t *testing.T, gomod string, env []string, args ...string) (string, error) {
+	t.Helper()
+	makeBin, err := exec.LookPath("make")
+	if err != nil {
+		t.Fatalf("make is needed to prove the Makefile pin: %v", err)
+	}
+	dir := t.TempDir()
+	mk := readRepoFile(t, "Makefile") + "\nqb-print-gotoolchain:\n\t@echo \"$$GOTOOLCHAIN\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "Makefile"), []byte(mk), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(gomod), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(makeBin, append([]string{"-s"}, append(args, "qb-print-gotoolchain")...)...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func TestMakefileGoModToolchainBeatsCallers(t *testing.T) {
+	const gomod = "module x\n\ngo 1.27\n\ntoolchain go1.27.5\n"
+	cases := []struct {
+		name string
+		env  []string
+		args []string
+	}{
+		{"no caller value", nil, nil},
+		{"command-line assignment", nil, []string{"GOTOOLCHAIN=local"}},
+		{"environment value", []string{"GOTOOLCHAIN=go1.26.0"}, nil},
+		{"environment value under make -e", []string{"GOTOOLCHAIN=local"}, []string{"-e"}},
+	}
+	for _, c := range cases {
+		got, err := runRepoMakefile(t, gomod, c.env, c.args...)
+		if err != nil || got != "go1.27.5" {
+			t.Errorf("%s: recipe saw GOTOOLCHAIN %q (err %v), want go.mod's go1.27.5", c.name, got, err)
+		}
+	}
+}
+
+func TestMakefileStopsWithoutGoModToolchain(t *testing.T) {
+	const gomod = "module x\n\ngo 1.27\n"
+	cases := []struct {
+		name string
+		env  []string
+		args []string
+	}{
+		{"no caller value", nil, nil},
+		{"caller supplies a value on the command line", nil, []string{"GOTOOLCHAIN=go1.27.5"}},
+		{"caller supplies a value under make -e", []string{"GOTOOLCHAIN=go1.27.5"}, []string{"-e"}},
+	}
+	for _, c := range cases {
+		out, err := runRepoMakefile(t, gomod, c.env, c.args...)
+		if err == nil || !strings.Contains(out, "no toolchain line") {
+			t.Errorf("%s: make must stop when go.mod has no toolchain line, got err %v, output %q", c.name, err, out)
 		}
 	}
 }
