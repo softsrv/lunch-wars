@@ -82,13 +82,10 @@ these slash commands.
 
 ## Development
 
-The rule: every toolchain, tool and image this repo is built, tested or
-developed with is pinned to one exact release. Go is an exact patch release
-(`toolchain goX.Y.Z` in `go.mod`), tools such as Air are locked in
-`go.mod`/`go.sum` at an exact version, and every image (the `Dockerfile`'s
-`FROM`, `compose.yaml`'s `image:`) names an exact tag plus an `@sha256:`
-digest. No `@latest`, floating tags or version ranges. The tests in
-`internal/pins` fail if a pin starts to float.
+Every toolchain, tool and image this repo is built, tested or developed with
+is pinned to one exact release, owned by `go.mod`, the `Dockerfile` or
+`compose.yaml`; the tests in `internal/pins` fail if a pin starts to float.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the rule and how to bump a pin.
 
 Go's release is pinned by the `toolchain` line in `go.mod`. The `make`
 targets run every `go` command under it (Go downloads that release if your
