@@ -6,17 +6,46 @@ import (
 	"testing"
 )
 
-// Claim 1.4: no pin-declaring directive in go.mod, Makefile, Dockerfile or
-// compose.yaml floats. Only directive-shaped lines are scanned, never prose, so
-// README.md and CONTRIBUTING.md may name the forbidden forms.
+// Claim 1.4: no pin in go.mod, Makefile, Dockerfile or compose.yaml floats.
+// The scan fails closed: it reads EVERY line of those four files as raw text,
+// never asking whether a line is a recipe, a rule or a YAML key, and refuses
+// any floating marker anywhere on it. The only lines skipped are full-line `#`
+// comments that do not continue a line ending in `\` (in go.mod, none: `#` is
+// not its comment). Prose files (README.md, CONTRIBUTING.md) are not read, so
+// they may name the forbidden forms.
 
 var (
-	fltImageTagRe   = regexp.MustCompile(`^\d+(\.\d+)+(-[A-Za-z0-9.]+)?$`)
-	fltDigestRe     = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-	fltGoInstallRe  = regexp.MustCompile(`\bgo\s+(install|get)\b`)
-	fltShellSepRe   = regexp.MustCompile(`&&|\|\||[;|]`)
+	fltImageTagRe  = regexp.MustCompile(`^\d+(\.\d+)+(-[A-Za-z0-9.]+)?$`)
+	fltDigestRe    = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	fltGoInstallRe = regexp.MustCompile(`\bgo\s+(install|get)\b`)
+	fltShellSepRe  = regexp.MustCompile(`&&|\|\||[;|]`)
+	fltLatestRe    = regexp.MustCompile(`(?i)[@:]latest\b`)
+	// A module path with a version: `example.com/x/y@<version>`.
+	fltModVersionRe = regexp.MustCompile(`((?:[A-Za-z0-9._~-]+/)+[A-Za-z0-9._~-]+)@([^\s"';)&|]+)`)
+	fltImageWordRe  = regexp.MustCompile(`\bimage\b`)
+	fltImageKeyTail = regexp.MustCompile(`^["']?\s*:(.*)$`)
+	// An `image:` key at line start, bare or quoted (used by composeProblems).
 	fltComposeKeyRe = regexp.MustCompile(`^\s*(?:-\s+)?(?:image|"image"|'image')\s*:(.*)$`)
+	fltDockerFromRe = regexp.MustCompile(`(?i)\bfrom=([^\s,]+)`)
+	fltDigitsRe     = regexp.MustCompile(`^\d+$`)
 )
+
+// fltScanLines returns every line of a pin file to scan. With hashComments, a
+// line whose first non-blank character is `#` is skipped, unless the line
+// before it ends in `\` (then it may be part of a command, so it is scanned).
+func fltScanLines(text string, hashComments bool) []string {
+	var out []string
+	prevContinues := false
+	for _, l := range lines(text) {
+		continues := strings.HasSuffix(strings.TrimRight(l, " \t\r"), "\\")
+		comment := hashComments && strings.HasPrefix(strings.TrimSpace(l), "#")
+		if !comment || prevContinues {
+			out = append(out, l)
+		}
+		prevContinues = continues
+	}
+	return out
+}
 
 // fltImageRefProblem returns why an image reference floats ("" when it is an
 // exact tag plus a sha256 digest).
@@ -36,9 +65,58 @@ func fltImageRefProblem(ref string) string {
 	return ""
 }
 
-// fltGoModProblems checks go.mod's toolchain line and air require.
-func fltGoModProblems(gomod string) []string {
+// fltLineProblems applies the markers every pin file shares to one raw line:
+// `@latest` / `:latest` anywhere, any `module/path@version` whose version is
+// not an exact vX.Y.Z, and any `go install` / `go get` (in any command of a
+// `&&`, `||`, `;` or `|` chain, wherever it sits on the line) of a package
+// without an exact @vX.Y.Z.
+func fltLineProblems(l string) []string {
 	var problems []string
+	line := strings.TrimSpace(l)
+	if fltLatestRe.MatchString(l) {
+		problems = append(problems, "floating latest: "+line)
+	}
+	for _, m := range fltModVersionRe.FindAllStringSubmatch(l, -1) {
+		if !semverRe.MatchString(m[2]) {
+			problems = append(problems, "module version is not an exact vX.Y.Z: "+m[0])
+		}
+	}
+	for _, cmd := range fltShellSepRe.Split(l, -1) {
+		loc := fltGoInstallRe.FindStringIndex(cmd)
+		if loc == nil {
+			continue
+		}
+		pkgs := 0
+		for _, arg := range strings.Fields(cmd[loc[1]:]) {
+			arg = strings.Trim(arg, `"'()`)
+			if arg == "" || strings.HasPrefix(arg, "-") {
+				continue
+			}
+			pkgs++
+			_, v, ok := strings.Cut(arg, "@")
+			if !ok || !semverRe.MatchString(v) {
+				problems = append(problems, "go install without an exact @vX.Y.Z: "+strings.TrimSpace(cmd))
+			}
+		}
+		if pkgs == 0 {
+			problems = append(problems, "go install names no package: "+strings.TrimSpace(cmd))
+		}
+	}
+	return problems
+}
+
+func fltAllLineProblems(text string, hashComments bool) []string {
+	var problems []string
+	for _, l := range fltScanLines(text, hashComments) {
+		problems = append(problems, fltLineProblems(l)...)
+	}
+	return problems
+}
+
+// fltGoModProblems checks go.mod's toolchain line and air require, and every
+// line for the shared markers.
+func fltGoModProblems(gomod string) []string {
+	problems := fltAllLineProblems(gomod, false)
 	found := false
 	for _, l := range lines(gomod) {
 		f := strings.Fields(l)
@@ -58,74 +136,77 @@ func fltGoModProblems(gomod string) []string {
 	return problems
 }
 
-// fltMakefileProblems checks every package of every `go install` / `go get`
-// command on a recipe line (each command of a `&&`, `||`, `;` or `|` chain)
-// for an exact @vX.Y.Z.
+// fltMakefileProblems scans every Makefile line (recipe, rule, assignment or
+// anything else) for the shared markers.
 func fltMakefileProblems(mk string) []string {
-	var problems []string
-	for _, l := range lines(mk) {
-		if !strings.HasPrefix(l, "\t") {
-			continue
-		}
-		for _, cmd := range fltShellSepRe.Split(l, -1) {
-			loc := fltGoInstallRe.FindStringIndex(cmd)
-			if loc == nil {
-				continue
-			}
-			pkgs := 0
-			for _, arg := range strings.Fields(cmd[loc[1]:]) {
-				arg = strings.Trim(arg, `"'`)
-				if strings.HasPrefix(arg, "-") {
-					continue
-				}
-				pkgs++
-				_, v, ok := strings.Cut(arg, "@")
-				if !ok || !semverRe.MatchString(v) {
-					problems = append(problems, "go install without an exact @vX.Y.Z: "+strings.TrimSpace(cmd))
-				}
-			}
-			if pkgs == 0 {
-				problems = append(problems, "go install names no package: "+strings.TrimSpace(cmd))
-			}
-		}
-	}
-	return problems
+	return fltAllLineProblems(mk, true)
 }
 
-// fltDockerfileProblems checks every FROM instruction, in any case and with
-// any whitespace around it.
+// fltDockerfileProblems scans every Dockerfile line for the shared markers,
+// checks every FROM instruction's image (a FROM whose image is on a
+// continuation line fails: its reference reads as `\`), and every `from=`
+// (COPY --from, RUN --mount from=) names an earlier stage, a stage index or a
+// pinned image.
 func fltDockerfileProblems(df string) []string {
 	var problems []string
-	for _, l := range lines(df) {
+	stages := map[string]bool{}
+	for _, l := range fltScanLines(df, true) {
+		problems = append(problems, fltLineProblems(l)...)
 		fields := strings.Fields(l)
-		if len(fields) == 0 || !strings.EqualFold(fields[0], "FROM") {
+		if len(fields) > 0 && strings.EqualFold(fields[0], "FROM") {
+			var ref string
+			rest := fields[1:]
+			for i, f := range rest {
+				if !strings.HasPrefix(f, "--") {
+					ref = f
+					if i+2 < len(rest) && strings.EqualFold(rest[i+1], "AS") {
+						stages[strings.ToLower(rest[i+2])] = true
+					}
+					break
+				}
+			}
+			if p := fltImageRefProblem(ref); p != "" {
+				problems = append(problems, "FROM "+p)
+			}
 			continue
 		}
-		var ref string
-		for _, f := range fields[1:] {
-			if !strings.HasPrefix(f, "--") {
-				ref = f
-				break
+		for _, m := range fltDockerFromRe.FindAllStringSubmatch(l, -1) {
+			v := strings.Trim(m[1], `"'`)
+			if stages[strings.ToLower(v)] || fltDigitsRe.MatchString(v) {
+				continue
 			}
-		}
-		if p := fltImageRefProblem(ref); p != "" {
-			problems = append(problems, "FROM "+p)
+			if p := fltImageRefProblem(v); p != "" {
+				problems = append(problems, "from= "+p)
+			}
 		}
 	}
 	return problems
 }
 
-// fltComposeProblems checks every `image:` key, bare or quoted.
+// fltComposeProblems scans every compose.yaml line for the shared markers,
+// refuses flow-style mappings (`{` or `}`) as an unsupported form, and
+// requires every `image` word to be an `image:` key (bare or quoted) whose
+// value on the same line is a pinned reference. Anything else (an alias, a
+// block scalar, a complex key, `image` inside another word or value) fails.
 func fltComposeProblems(compose string) []string {
 	var problems []string
-	for _, l := range lines(compose) {
-		m := fltComposeKeyRe.FindStringSubmatch(l)
-		if m == nil {
+	for _, l := range fltScanLines(compose, true) {
+		line := strings.TrimSpace(l)
+		problems = append(problems, fltLineProblems(l)...)
+		if strings.ContainsAny(l, "{}") {
+			problems = append(problems, "flow-style mapping is not a supported form: "+line)
 			continue
 		}
-		rest, _, _ := strings.Cut(m[1], " #")
-		if p := fltImageRefProblem(strings.TrimSpace(rest)); p != "" {
-			problems = append(problems, "image: "+p)
+		for _, loc := range fltImageWordRe.FindAllStringIndex(l, -1) {
+			m := fltImageKeyTail.FindStringSubmatch(l[loc[1]:])
+			if m == nil || (loc[0] > 0 && strings.ContainsAny(l[loc[0]-1:loc[0]], "-.")) {
+				problems = append(problems, "image is not a plain `image:` key: "+line)
+				continue
+			}
+			rest, _, _ := strings.Cut(m[1], " #")
+			if p := fltImageRefProblem(strings.TrimSpace(rest)); p != "" {
+				problems = append(problems, "image: "+p)
+			}
 		}
 	}
 	return problems
@@ -169,6 +250,18 @@ func TestFloatingPins_Cases(t *testing.T) {
 		{"make two packages second latest", fltMakefileProblems("x:\n\tgo install example.com/one@v1.2.3 example.com/two@latest\n"), true},
 		{"make install no package", fltMakefileProblems("x:\n\tgo install\n"), true},
 		{"make comment names latest", fltMakefileProblems("# go install x@latest\nx:\n\tgo build ./...\n"), false},
+		{"make inline rule recipe latest", fltMakefileProblems("tool: ; go install example.com/tool@latest\n"), true},
+		{"make inline rule recipe unversioned", fltMakefileProblems("tool: ; go install example.com/tool\n"), true},
+		{"make inline rule recipe exact", fltMakefileProblems("tool: ; go install example.com/tool@v1.2.3\n"), false},
+		{"make space-indented recipe latest", fltMakefileProblems(".RECIPEPREFIX = >\nx:\n> go install example.com/t@latest\n"), true},
+		{"make variable holds latest", fltMakefileProblems("AIR := github.com/air-verse/air@latest\nx:\n\tgo run $(AIR)\n"), true},
+		{"make go run module latest", fltMakefileProblems("x:\n\tgo run example.com/t@latest\n"), true},
+		{"make go run module branch", fltMakefileProblems("x:\n\tgo run example.com/t@main\n"), true},
+		{"make shell call latest", fltMakefileProblems("V := $(shell go install example.com/t@latest)\n"), true},
+		{"make continuation latest", fltMakefileProblems("x:\n\tgo build ./... && \\\n\tgo install example.com/t@latest\n"), true},
+		{"make comment after continuation scanned", fltMakefileProblems("x:\n\techo a \\\n# go install example.com/t@latest\n"), true},
+		{"make docker latest", fltMakefileProblems("x:\n\tdocker run redis:latest\n"), true},
+		{"make upper LATEST", fltMakefileProblems("x:\n\tgo install example.com/t@LATEST\n"), true},
 
 		{"FROM exact", fltDockerfileProblems("FROM golang:1.27.5-bookworm" + fltDigest + "\n"), false},
 		{"FROM exact with stage", fltDockerfileProblems("FROM --platform=linux/amd64 golang:1.27.5-bookworm" + fltDigest + " AS b\n"), false},
@@ -183,6 +276,12 @@ func TestFloatingPins_Cases(t *testing.T) {
 		{"FROM indented no digest", fltDockerfileProblems("  FROM golang:1.27.5-bookworm\n"), true},
 		{"FROM tab exact", fltDockerfileProblems("FROM\tgolang:1.27.5-bookworm" + fltDigest + "\n"), false},
 		{"FROM in comment", fltDockerfileProblems("# FROM golang:latest\n"), false},
+		{"FROM image on continuation line", fltDockerfileProblems("FROM \\\n  golang:latest\n"), true},
+		{"COPY --from floating image", fltDockerfileProblems("FROM golang:1.27.5-bookworm" + fltDigest + "\nCOPY --from=redis:latest /x /x\n"), true},
+		{"COPY --from unpinned image", fltDockerfileProblems("FROM golang:1.27.5-bookworm" + fltDigest + "\nCOPY --from=alpine /x /x\n"), true},
+		{"COPY --from named stage", fltDockerfileProblems("FROM golang:1.27.5-bookworm" + fltDigest + " AS build\nFROM golang:1.27.5-bookworm" + fltDigest + "\nCOPY --from=build /x /x\n"), false},
+		{"RUN go install latest", fltDockerfileProblems("FROM golang:1.27.5-bookworm" + fltDigest + "\nRUN go install example.com/t@latest\n"), true},
+		{"RUN after && go install unversioned", fltDockerfileProblems("FROM golang:1.27.5-bookworm" + fltDigest + "\nRUN true && go install example.com/t\n"), true},
 
 		{"compose exact", fltComposeProblems("    image: postgres:16.16-alpine" + fltDigest + "\n"), false},
 		{"compose latest", fltComposeProblems("    image: postgres:latest" + fltDigest + "\n"), true},
@@ -195,6 +294,15 @@ func TestFloatingPins_Cases(t *testing.T) {
 		{"compose exact with comment", fltComposeProblems("    image: postgres:16.16-alpine" + fltDigest + " # pinned\n"), false},
 		{"compose list-item key latest", fltComposeProblems("  - image: postgres:latest\n"), true},
 		{"compose prose names latest", fltComposeProblems("# image: postgres:latest\n"), false},
+		{"compose flow-style sidecar latest", fltComposeProblems("services:\n  cache: {image: redis:latest}\n"), true},
+		{"compose flow-style pinned is still unsupported", fltComposeProblems("services:\n  cache: {image: \"postgres:16.16-alpine" + fltDigest + "\"}\n"), true},
+		{"compose flow-style services", fltComposeProblems("services: {}\n"), true},
+		{"compose flow sequence latest", fltComposeProblems("  cache:\n    command: [redis:latest]\n"), true},
+		{"compose image on next line", fltComposeProblems("    image:\n      redis:latest\n"), true},
+		{"compose image block scalar", fltComposeProblems("    image: >-\n      redis\n"), true},
+		{"compose image alias", fltComposeProblems("    image: *img\n"), true},
+		{"compose complex image key", fltComposeProblems("    ? image\n    : redis\n"), true},
+		{"compose env latest", fltComposeProblems("    environment:\n      TAG: latest\n      REF: redis:latest\n"), true},
 	} {
 		fltExpect(t, c.name, c.got, c.bad)
 	}

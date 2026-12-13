@@ -42,6 +42,14 @@ Bump a pin only in its owner file, then run the pin tests:
 go test ./internal/pins/
 ```
 
+The pin tests run the real `Makefile`, so they need GNU `make` and `awk` on
+your host besides Go; without `make` they fail rather than skip. On a host
+without them, run the tests in the pinned image instead, which has both:
+
+```sh
+docker build -t munchbot-dev . && docker run --rm munchbot-dev go test ./internal/pins/
+```
+
 - **Go:** edit the `toolchain` line in `go.mod`, then update the
   `Dockerfile`'s `FROM` to the image for the same release and refresh its
   `@sha256:` digest from the registry.

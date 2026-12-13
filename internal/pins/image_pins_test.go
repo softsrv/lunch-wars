@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -81,49 +82,64 @@ func dockerfileProblems(dockerfile, gomod string) []string {
 	return problems
 }
 
-// composeProblems lists every way compose.yaml fails claim 1.6.
+// composeProblems lists every way compose.yaml fails claim 1.6. It accepts
+// one strict shape and nothing else: `services:` at column 0, `test-pg:` (bare
+// or quoted) exactly one indent level under it, and `image:` exactly one
+// indent level under `test-pg:`, a direct property of the service. That must
+// be the only `image` token in the file (comments aside): an `image` at any
+// other place or depth (under labels, another service, a top-level key) fails.
 func composeProblems(compose string) []string {
 	var problems []string
-	type owned struct{ service, image string }
-	var images []owned
-	inServices := false
-	service, serviceIndent := "", -1
+	var (
+		inServices               bool
+		servicesSeen             bool
+		levelIndent              = -1 // one indent level, from the first key under services:
+		inTestPG                 bool
+		directImage, otherImages int
+		image                    string
+	)
 	for _, raw := range strings.Split(compose, "\n") {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
 		indent := len(raw) - len(strings.TrimLeft(raw, " "))
-		switch {
-		case indent == 0:
+		if indent == 0 {
 			inServices = trimmed == "services:"
-			service, serviceIndent = "", -1
-		case inServices && (serviceIndent == -1 || indent <= serviceIndent):
-			// A key directly under services: names a service.
-			serviceIndent = indent
-			service = strings.Trim(strings.TrimSuffix(trimmed, ":"), `"'`)
+			servicesSeen = servicesSeen || inServices
+			inTestPG = false
+		} else if inServices {
+			if levelIndent == -1 {
+				levelIndent = indent
+			}
+			if indent == levelIndent {
+				key := strings.Trim(strings.TrimSuffix(trimmed, ":"), `"'`)
+				inTestPG = strings.HasSuffix(trimmed, ":") && key == "test-pg"
+			}
+		}
+		if !fltImageWordRe.MatchString(raw) {
 			continue
 		}
-		// Every image key (bare or quoted, the same keys the floating scan
-		// reads) counts toward "exactly one"; only one nested under a service
-		// has an owner.
-		if m := fltComposeKeyRe.FindStringSubmatch(raw); m != nil {
-			owner := ""
-			if inServices && indent > serviceIndent {
-				owner = service
-			}
+		m := fltComposeKeyRe.FindStringSubmatch(raw)
+		if m != nil && inServices && inTestPG && indent == 2*levelIndent && strings.Count(raw, "image") == 1 {
+			directImage++
 			rest, _, _ := strings.Cut(m[1], " #")
-			images = append(images, owned{owner, strings.Trim(strings.TrimSpace(rest), `"'`)})
+			image = strings.Trim(strings.TrimSpace(rest), `"'`)
+			continue
 		}
+		otherImages++
 	}
-	if len(images) != 1 {
-		return []string{"compose.yaml must name exactly one image"}
+	if !servicesSeen {
+		problems = append(problems, "compose.yaml has no `services:` at column 0")
 	}
-	if !composePGRe.MatchString(images[0].image) {
-		problems = append(problems, "image is not postgres:16.x-alpine@sha256:<digest>: "+images[0].image)
+	if directImage != 1 {
+		problems = append(problems, "test-pg must have exactly one direct `image:` (found "+strconv.Itoa(directImage)+")")
 	}
-	if images[0].service != "test-pg" {
-		problems = append(problems, "no test-pg service owns the image (owner: "+images[0].service+")")
+	if otherImages != 0 {
+		problems = append(problems, "an image is named outside services.test-pg.image ("+strconv.Itoa(otherImages)+" line(s))")
+	}
+	if directImage == 1 && !composePGRe.MatchString(image) {
+		problems = append(problems, "image is not postgres:16.x-alpine@sha256:<digest>: "+image)
 	}
 	return problems
 }
@@ -203,13 +219,22 @@ func TestComposeProblems_Cases(t *testing.T) {
 		{"latest", "services:\n  test-pg:\n    image: postgres:latest\n", "image is not"},
 		{"no digest", strings.Replace(good, "@sha256:"+digest, "", 1), "image is not"},
 		{"other major", strings.Replace(good, "16.11", "17.2", 1), "image is not"},
-		{"no image", "services:\n  test-pg:\n", "exactly one image"},
-		{"wrong service", strings.Replace(good, "test-pg", "db", 1), "no test-pg service"},
-		{"renamed service, test-pg only in a comment", "# test-pg: migrated to db\nservices:\n  # test-pg:\n  db:\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", "no test-pg service"},
-		{"test-pg exists but another service owns the image", "services:\n  test-pg:\n    ports:\n      - \"55432:5432\"\n  db:\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", "no test-pg service"},
-		{"image outside services", "x-test-pg:\n  image: postgres:16.11-alpine@sha256:" + digest + "\nservices:\n  test-pg:\n    ports: []\n", "no test-pg service"},
+		{"no image", "services:\n  test-pg:\n", "exactly one direct"},
+		{"wrong service", strings.Replace(good, "test-pg", "db", 1), "exactly one direct"},
+		{"renamed service, test-pg only in a comment", "# test-pg: migrated to db\nservices:\n  # test-pg:\n  db:\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
+		{"test-pg exists but another service owns the image", "services:\n  test-pg:\n    ports:\n      - \"55432:5432\"\n  db:\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
+		{"image outside services", "x-test-pg:\n  image: postgres:16.11-alpine@sha256:" + digest + "\nservices:\n  test-pg:\n    ports: []\n", "outside services.test-pg.image"},
 		{"test-pg with more keys before image", "services:\n  test-pg:\n    environment:\n      POSTGRES_DB: munchbot\n    image: postgres:16.11-alpine@sha256:" + digest + "\n", ""},
-		{"quoted image key under another service", good + "  db:\n    \"image\": postgres:latest\n", "exactly one image"},
+		{"quoted image key under another service", good + "  db:\n    \"image\": postgres:latest\n", "outside services.test-pg.image"},
+		{"pinned value only under test-pg.labels", "services:\n  test-pg:\n    labels:\n      image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
+		{"labels image beside the direct image", good + "    labels:\n      image: postgres:16.11-alpine@sha256:" + digest + "\n", "outside services.test-pg.image"},
+		{"image nested deeper under test-pg", "services:\n  test-pg:\n    deploy:\n      x:\n        image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
+		{"image as a label value", good + "    labels:\n      - \"image=postgres\"\n", "outside services.test-pg.image"},
+		{"two direct images", good + "    image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
+		{"services not at column 0", "  services:\n    test-pg:\n      image: postgres:16.11-alpine@sha256:" + digest + "\n", "no `services:` at column 0"},
+		{"test-pg two levels under services", "services:\n  group:\n    test-pg:\n      image: postgres:16.11-alpine@sha256:" + digest + "\n", "exactly one direct"},
+		{"wider indent, still one level each", "services:\n    test-pg:\n        image: postgres:16.11-alpine@sha256:" + digest + "\n", ""},
+		{"image in another top-level section", good + "volumes:\n  image: {}\n", "outside services.test-pg.image"},
 		{"quoted service and key", "services:\n  \"test-pg\":\n    'image': \"postgres:16.11-alpine@sha256:" + digest + "\"\n", ""},
 	}
 	for _, c := range cases {
