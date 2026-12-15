@@ -13,7 +13,7 @@ import (
 // set, so `go test ./...` stays hermetic by default. Point it at a
 // throwaway database, e.g.:
 //
-//	docker run -d -e POSTGRES_PASSWORD=munchbot -e POSTGRES_DB=munchbot -p 55432:5432 postgres:16-alpine
+//	docker compose up -d test-pg
 //	MUNCHBOT_TEST_DATABASE_URL="postgres://postgres:munchbot@localhost:55432/munchbot?sslmode=disable" go test ./internal/store/... -v
 
 func testStore(t *testing.T) *Store {

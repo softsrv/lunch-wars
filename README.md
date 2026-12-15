@@ -64,12 +64,14 @@ these slash commands.
    ```
 
    Or, for hot reloading while developing (rebuilds and restarts on file
-   changes via [air](https://github.com/air-verse/air), installing it
-   automatically if it's not already on your `PATH`):
+   changes via [air](https://github.com/air-verse/air)):
 
    ```sh
    make dev
    ```
+
+   `make dev` runs `go tool air`, the Air version locked in `go.mod`/`go.sum`;
+   Go fetches it on first use, and any `air` on your `PATH` is never used.
 
    The app loads `.env` into its environment automatically (via
    [`godotenv`](https://github.com/joho/godotenv)) if the file exists;
@@ -80,9 +82,28 @@ these slash commands.
 
 ## Development
 
+Every toolchain, tool and image this repo is built, tested or developed with
+is pinned to one exact release, owned by `go.mod`, the `Dockerfile` or
+`compose.yaml`; the tests in `internal/pins` fail if a pin starts to float.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the rule and how to bump a pin.
+The pin tests need GNU `make` and `awk` on the host; without them, run them
+in the pinned `Dockerfile` image (CONTRIBUTING.md shows how).
+
+Go's release is pinned by the `toolchain` line in `go.mod`. The `make`
+targets run every `go` command under it (Go downloads that release if your
+installed one differs, and `make GOTOOLCHAIN=...` cannot override it):
+
 ```sh
-go build ./...
-go test ./...
+make build
+make test
+```
+
+To build and test in the pinned image instead (its Go equals go.mod's
+`toolchain` release; the image build fails if they drift):
+
+```sh
+docker build -t munchbot-test .
+docker run --rm munchbot-test
 ```
 
 The Postgres-backed tests in `internal/store` are skipped unless
@@ -90,12 +111,10 @@ The Postgres-backed tests in `internal/store` are skipped unless
 database:
 
 ```sh
-docker run -d --rm --name munchbot-test-pg \
-  -e POSTGRES_PASSWORD=munchbot -e POSTGRES_DB=munchbot \
-  -p 55432:5432 postgres:16-alpine
+docker compose up -d test-pg
 
 MUNCHBOT_TEST_DATABASE_URL="postgres://postgres:munchbot@localhost:55432/munchbot?sslmode=disable" \
-  go test ./... -v
+  make test
 
-docker stop munchbot-test-pg
+docker compose down
 ```
